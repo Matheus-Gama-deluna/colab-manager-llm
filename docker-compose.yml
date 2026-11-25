@@ -1,0 +1,21 @@
+services:
+  colab-orchestrator:
+    build: .
+    container_name: colab-llm-orchestrator
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - ORCHESTRATOR_HOST=0.0.0.0
+      - ORCHESTRATOR_PORT=8090
+      - DATA_DIR=/app/data
+      - DATABASE_PATH=/app/data/orchestrator.db
+    ports:
+      # Exposto apenas em loopback do VPS para Hermes Agent / OmniRouter locais
+      - "127.0.0.1:8090:8090"
+    volumes:
+      - ./data:/app/data
+      # Compartilha credenciais/sessões do google-colab-cli e chave SSH do host
+      - ${HOME}/.config/colab-cli:/root/.config/colab-cli
+      - ${HOME}/.config/gcloud:/root/.config/gcloud:ro
+      - ${HOME}/.ssh:/root/.ssh:ro

@@ -1,0 +1,17 @@
+.git
+.venv
+.env
+.env.*
+.audit*
+.config
+.ssh
+data
+work
+outputs
+**/resultados-colab
+**/__pycache__
+**/*.log
+**/*.db*
+**/*.sqlite*
+**/.vault.key
+**/*.pem

@@ -1,0 +1,15 @@
+[Unit]
+Description=Colab LLM Orchestrator (OpenAI-compatible gateway for Google Colab AI Pro)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/colab-llm-orchestrator
+EnvironmentFile=/opt/colab-llm-orchestrator/.env
+ExecStart=/usr/local/bin/uv run uvicorn colab_orchestrator.main:app --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

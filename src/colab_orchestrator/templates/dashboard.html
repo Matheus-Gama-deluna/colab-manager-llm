@@ -1,0 +1,290 @@
+{% extends "base.html" %}
+{% block content %}
+{% if status.dry_run %}
+<div class="mb-4 rounded-lg border border-amber-700 bg-amber-950 px-4 py-3 text-sm text-amber-100" role="status">
+  Modo simulado · saldo, modelos e ações do runtime são ilustrativos.
+</div>
+{% endif %}
+<div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+  <!-- Torre de Controle -->
+  <section class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+    <div class="flex items-center justify-between">
+      <h2 class="text-base font-semibold text-white">Torre de Controle do Runtime</h2>
+      <span id="statusBadge" class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-800 text-slate-200">
+        {{ status.status }}
+      </span>
+    </div>
+
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+      <div class="bg-slate-950 border border-slate-800 rounded-lg p-3">
+        <div class="text-xs text-slate-400">GPU Ativa</div>
+        <div id="activeGpu" class="font-semibold text-white mt-1">{{ status.active_gpu or "—" }}</div>
+      </div>
+      <div class="bg-slate-950 border border-slate-800 rounded-lg p-3">
+        <div class="text-xs text-slate-400">Modelo Ativo</div>
+        <div id="activeModel" class="font-semibold text-indigo-300 mt-1 truncate">{{ status.active_profile_slug or "—" }}</div>
+      </div>
+      <div class="bg-slate-950 border border-slate-800 rounded-lg p-3">
+        <div class="text-xs text-slate-400">Saldo CUs</div>
+        <div id="cuBalance" class="font-semibold text-emerald-400 mt-1">
+          {% if status.usage.balance_cu is not none %}{{ "%.1f"|format(status.usage.balance_cu) }} CU{% else %}—{% endif %}
+        </div>
+      </div>
+      <div class="bg-slate-950 border border-slate-800 rounded-lg p-3">
+        <div class="text-xs text-slate-400">Ociosidade / TTL</div>
+        <div id="idleInfo" class="font-semibold text-slate-200 mt-1">{{ status.idle_seconds }}s / {{ status.idle_ttl_seconds }}s</div>
+      </div>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-3 pt-2">
+      <select id="wakeProfileSelect" class="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100">
+        {% for p in profiles %}
+        <option value="{{ p.slug }}" {% if p.is_default %}selected{% endif %}>{{ p.display_name }} ({{ p.preferred_gpu }})</option>
+        {% endfor %}
+      </select>
+      <select id="wakeGpuOverride" class="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100">
+        <option value="">GPU do perfil</option>
+        <option value="T4">Forçar T4 (16 GB)</option>
+        <option value="L4">Forçar L4 (24 GB)</option>
+        <option value="A100">Forçar A100</option>
+      </select>
+      <button onclick="wakeRuntime()" class="bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium px-4 py-2 rounded-lg">
+        Ligar / Trocar
+      </button>
+      <button onclick="stopRuntime()" class="bg-rose-600/90 hover:bg-rose-500 text-white text-sm font-medium px-4 py-2 rounded-lg">
+        Desligar runtime
+      </button>
+      <button onclick="refreshUsage()" class="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm px-3 py-2 rounded-lg">
+        Atualizar CUs
+      </button>
+      <a href="{{ llama_swap_ui }}" target="_blank" class="text-xs text-indigo-400 hover:underline ml-auto">
+        Abrir llama-swap UI ↗
+      </a>
+    </div>
+    <p id="actionFeedback" class="text-xs text-slate-400"></p>
+  </section>
+
+  <!-- Economia e Políticas -->
+  <section class="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
+    <h2 class="text-base font-semibold text-white">Economia &amp; Cold-Start</h2>
+    <form id="settingsForm" onsubmit="saveSettings(event)" class="space-y-3 text-xs">
+      <div>
+        <label class="block text-slate-400 mb-1">Política de Cold-Start</label>
+        <select name="cold_start_policy" class="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-slate-100">
+          <option value="fail_fast_warmup" {% if config.cold_start_policy == 'fail_fast_warmup' %}selected{% endif %}>
+            Fail-Fast 503 + Warm-up em background (Hermes/OmniRouter)
+          </option>
+          <option value="blocking_wake" {% if config.cold_start_policy == 'blocking_wake' %}selected{% endif %}>
+            Blocking Wake (espera GPU subir na requisição)
+          </option>
+        </select>
+      </div>
+      <div class="grid grid-cols-2 gap-2">
+        <div>
+          <label class="block text-slate-400 mb-1">Hard Cap (CU mín.)</label>
+          <input name="cu_hard_cap_min_balance" type="number" step="0.5" value="{{ config.cu_hard_cap_min_balance }}"
+                 class="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+        </div>
+        <div>
+          <label class="block text-slate-400 mb-1">Session Lock (min)</label>
+          <input name="session_lock_ttl_minutes" type="number" value="{{ config.session_lock_ttl_minutes }}"
+                 class="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+        </div>
+      </div>
+      <div class="grid grid-cols-3 gap-2">
+        <div>
+          <label class="block text-slate-400 mb-1">TTL T4 (m)</label>
+          <input name="idle_ttl_t4_minutes" type="number" value="{{ config.idle_ttl_t4_minutes }}"
+                 class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" />
+        </div>
+        <div>
+          <label class="block text-slate-400 mb-1">TTL L4 (m)</label>
+          <input name="idle_ttl_l4_minutes" type="number" value="{{ config.idle_ttl_l4_minutes }}"
+                 class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" />
+        </div>
+        <div>
+          <label class="block text-slate-400 mb-1">TTL A100 (m)</label>
+          <input name="idle_ttl_a100_minutes" type="number" value="{{ config.idle_ttl_a100_minutes }}"
+                 class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1.5" />
+        </div>
+      </div>
+      <div>
+        <label class="block text-slate-400 mb-1">
+          Hugging Face Token ({% if config.has_hf_token %}salvo no cofre{% else %}não configurado{% endif %})
+        </label>
+        <input name="hf_token" type="password" placeholder="hf_... (deixe em branco para manter)"
+               class="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+      </div>
+      <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-medium py-2 rounded-lg">
+        Salvar Configurações
+      </button>
+    </form>
+  </section>
+
+  <!-- Catálogo de Perfis Abliterated -->
+  <section class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+    <h2 class="text-base font-semibold text-white">Catálogo de Modelos (Abliterated / Heretic / Open-Weight)</h2>
+    <div class="overflow-x-auto">
+      <table class="w-full text-left text-xs border-collapse">
+        <thead>
+          <tr class="border-b border-slate-800 text-slate-400">
+            <th class="py-2 pr-3">Slug OpenAI</th>
+            <th class="py-2 pr-3">Repositório HF</th>
+            <th class="py-2 pr-3">GPU</th>
+            <th class="py-2 pr-3">Contexto</th>
+            <th class="py-2">Ações</th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-800/70">
+          {% for p in profiles %}
+          <tr>
+            <td class="py-2.5 pr-3 font-mono text-indigo-300">{{ p.slug }}</td>
+            <td class="py-2.5 pr-3 text-slate-300">{{ p.hf_repo }} <span class="text-slate-500">({{ p.hf_filename }})</span></td>
+            <td class="py-2.5 pr-3">{{ p.preferred_gpu }}{% if p.fallback_gpu %} → {{ p.fallback_gpu }}{% endif %}</td>
+            <td class="py-2.5 pr-3">{{ p.context_length }}</td>
+            <td class="py-2.5">
+              <button onclick="deleteProfile('{{ p.slug }}')" class="text-rose-400 hover:underline">Remover</button>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <details class="bg-slate-950 border border-slate-800 rounded-lg p-3">
+      <summary class="cursor-pointer text-xs font-semibold text-indigo-300">+ Adicionar / Atualizar Perfil Hugging Face</summary>
+      <form id="profileForm" onsubmit="saveProfile(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3 text-xs">
+        <input name="slug" required placeholder="slug (ex: qwen3.8-27b-custom)" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5" />
+        <input name="display_name" required placeholder="Nome exibido" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5" />
+        <input name="hf_repo" required placeholder="owner/repo-GGUF" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5" />
+        <input name="hf_filename" required value="*Q4_K_M*.gguf" placeholder="*Q4_K_M*.gguf" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5" />
+        <select name="preferred_gpu" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5">
+          <option value="L4">GPU Preferida: L4 (24 GB)</option>
+          <option value="T4">GPU Preferida: T4 (16 GB)</option>
+          <option value="A100">GPU Preferida: A100</option>
+        </select>
+        <input name="context_length" type="number" value="65536" class="bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5" />
+        <button type="submit" class="sm:col-span-2 bg-indigo-600 hover:bg-indigo-500 text-white py-2 rounded-lg font-medium">
+          Salvar Perfil no Catálogo
+        </button>
+      </form>
+    </details>
+  </section>
+
+  <!-- Integrações (Hermes & OmniRouter) -->
+  <section class="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
+    <h2 class="text-base font-semibold text-white">Conectar Hermes &amp; OmniRouter</h2>
+    <div class="text-xs space-y-2">
+      <div class="text-slate-400">Endpoint OpenAI-compatible (VPS local):</div>
+      <code class="block bg-slate-950 border border-slate-800 rounded p-2 text-emerald-400">{{ base_url }}</code>
+      <div class="text-slate-400 pt-1">Snippet `~/.hermes/config.yaml`:</div>
+      <pre class="bg-slate-950 border border-slate-800 rounded p-2 text-[11px] overflow-x-auto text-slate-300">providers:
+  colab:
+    api: {{ base_url }}
+    key_env: COLAB_ORCHESTRATOR_KEY
+    default_model: {{ default_model }}
+    context_length: 65536</pre>
+    </div>
+  </section>
+
+  <!-- Logs recentes -->
+  <section class="lg:col-span-3 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
+    <h2 class="text-base font-semibold text-white">Eventos &amp; Logs do Orquestrador</h2>
+    <div id="eventsContainer" class="bg-slate-950 border border-slate-800 rounded-lg p-3 max-h-64 overflow-y-auto font-mono text-xs space-y-1">
+      {% for ev in events %}
+      <div>
+        <span class="text-slate-500">[{{ ev.created_at[:19] }}]</span>
+        <span class="text-indigo-400">[{{ ev.component }}]</span>
+        <span class="text-slate-200">{{ ev.message }}</span>
+      </div>
+      {% else %}
+      <div class="text-slate-500">Nenhum evento registrado ainda.</div>
+      {% endfor %}
+    </div>
+  </section>
+</div>
+
+<script>
+const keyInput = document.getElementById('apiKeyInput');
+keyInput.value = localStorage.getItem('colab_orch_key') || '';
+keyInput.addEventListener('change', () => localStorage.setItem('colab_orch_key', keyInput.value));
+
+function authHeaders() {
+  return {
+    'Content-Type': 'application/json',
+    'Authorization': 'Bearer ' + (keyInput.value || '')
+  };
+}
+
+function setFeedback(msg) {
+  document.getElementById('actionFeedback').textContent = msg;
+}
+
+async function wakeRuntime() {
+  setFeedback('Acordando runtime no Google Colab...');
+  const resp = await fetch('/api/runtime/up', {
+    method: 'POST',
+    headers: authHeaders(),
+    body: JSON.stringify({
+      profile_slug: document.getElementById('wakeProfileSelect').value,
+      gpu_override: document.getElementById('wakeGpuOverride').value || null
+    })
+  });
+  const data = await resp.json();
+  setFeedback(resp.ok ? 'Runtime pronto: ' + data.profile : 'Erro: ' + (data.detail || resp.status));
+  setTimeout(() => location.reload(), 800);
+}
+
+async function stopRuntime() {
+  setFeedback('Encerrando runtime...');
+  const resp = await fetch('/api/runtime/down', { method: 'POST', headers: authHeaders() });
+  setFeedback(resp.ok ? 'Runtime desligado (0 CU).' : 'Erro ao desligar.');
+  setTimeout(() => location.reload(), 800);
+}
+
+async function refreshUsage() {
+  setFeedback('Consultando colab usage...');
+  const resp = await fetch('/api/usage/refresh', { method: 'POST', headers: authHeaders() });
+  setFeedback(resp.ok ? 'Saldo atualizado.' : 'Erro ao consultar saldo.');
+  setTimeout(() => location.reload(), 600);
+}
+
+async function saveSettings(e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const body = {
+    cold_start_policy: fd.get('cold_start_policy'),
+    cu_hard_cap_min_balance: parseFloat(fd.get('cu_hard_cap_min_balance')),
+    idle_ttl_t4_minutes: parseInt(fd.get('idle_ttl_t4_minutes'), 10),
+    idle_ttl_l4_minutes: parseInt(fd.get('idle_ttl_l4_minutes'), 10),
+    idle_ttl_a100_minutes: parseInt(fd.get('idle_ttl_a100_minutes'), 10),
+    session_lock_ttl_minutes: parseInt(fd.get('session_lock_ttl_minutes'), 10),
+  };
+  if (fd.get('hf_token')) body.hf_token = fd.get('hf_token');
+  const resp = await fetch('/api/settings', { method: 'PATCH', headers: authHeaders(), body: JSON.stringify(body) });
+  setFeedback(resp.ok ? 'Configurações salvas.' : 'Erro ao salvar configurações (verifique MASTER_API_KEY).');
+  if (resp.ok) setTimeout(() => location.reload(), 600);
+}
+
+async function saveProfile(e) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const body = {
+    slug: fd.get('slug'),
+    display_name: fd.get('display_name'),
+    hf_repo: fd.get('hf_repo'),
+    hf_filename: fd.get('hf_filename'),
+    preferred_gpu: fd.get('preferred_gpu'),
+    context_length: parseInt(fd.get('context_length'), 10),
+  };
+  const resp = await fetch('/api/profiles', { method: 'POST', headers: authHeaders(), body: JSON.stringify(body) });
+  setFeedback(resp.ok ? 'Perfil salvo no catálogo.' : 'Erro ao salvar perfil.');
+  if (resp.ok) setTimeout(() => location.reload(), 600);
+}
+
+async function deleteProfile(slug) {
+  const resp = await fetch('/api/profiles/' + encodeURIComponent(slug), { method: 'DELETE', headers: authHeaders() });
+  if (resp.ok) location.reload();
+}
+</script>
+{% endblock %}

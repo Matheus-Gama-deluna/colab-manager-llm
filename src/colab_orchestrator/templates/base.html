@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="pt-BR" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>{% block title %}Colab LLM Orchestrator{% endblock %}</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen antialiased">
+  <header class="border-b border-slate-800 bg-slate-900/70 backdrop-blur">
+    <div class="max-w-7xl mx-auto px-4 py-4 flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-xl font-bold tracking-tight text-white">Colab LLM Orchestrator</h1>
+        <p class="text-xs text-slate-400">Google AI Pro (T4 / L4 / A100) · OpenAI Gateway para Hermes Agent &amp; OmniRouter</p>
+      </div>
+      <div class="flex items-center gap-3">
+        <label class="text-xs text-slate-400" for="apiKeyInput">MASTER_API_KEY:</label>
+        <input id="apiKeyInput" type="password" placeholder="sk-colab-..."
+               class="bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-slate-200 w-52 focus:outline-none focus:border-indigo-500" />
+      </div>
+    </div>
+  </header>
+  <main class="max-w-7xl mx-auto px-4 py-6">
+    {% block content %}{% endblock %}
+  </main>
+</body>
+</html>
