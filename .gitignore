@@ -13,6 +13,7 @@ build/
 dist/
 *.egg-info/
 data/
+credentials/
 work/
 outputs/
 resultados-colab/
@@ -24,4 +25,7 @@ resultados-colab/
 .ssh/
 .config/
 *.pem
+*.key
+id_ed25519
+id_rsa
 .DS_Store

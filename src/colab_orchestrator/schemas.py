@@ -22,6 +22,7 @@ class ProfileUpsertRequest(BaseModel):
     display_name: str = Field(..., min_length=2, max_length=120)
     hf_repo: str = Field(..., description="Repositório Hugging Face no formato org/repo")
     hf_filename: str = Field(..., min_length=1, max_length=200)
+    hf_revision: Optional[str] = Field(default=None, pattern=r"^[a-fA-F0-9]{40}$")
     engine: str = Field(default="llama-server")
     preferred_gpu: str = Field(default="L4")
     fallback_gpu: Optional[str] = Field(default="T4")

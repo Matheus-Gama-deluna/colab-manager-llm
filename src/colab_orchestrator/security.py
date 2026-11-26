@@ -68,16 +68,35 @@ def verify_api_key(expected_key: str, authorization: Optional[str]) -> None:
             detail="Missing or invalid Authorization Bearer token.",
         )
     provided = authorization[len("Bearer ") :].strip()
-    if not hmac.compare_digest(provided, expected_key):
+    if not hmac.compare_digest(provided.encode("utf-8"), expected_key.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid API key.",
         )
 
 
+_EXAMPLE_ADMIN_KEYS = {"sk-colab-dev-change-me", "sk-colab-troque-esta-chave-antes-de-usar"}
+
+
 async def require_bearer_auth(
     request: Request,
     authorization: Optional[str] = Header(default=None),
 ) -> None:
-    expected = request.app.state.settings.master_api_key
+    settings = request.app.state.settings
+    expected = settings.master_api_key
+    if not expected or (not settings.dry_run and expected in _EXAMPLE_ADMIN_KEYS):
+        raise HTTPException(status_code=503, detail="Configure uma MASTER_API_KEY exclusiva.")
+    verify_api_key(expected, authorization)
+
+
+async def require_inference_auth(
+    request: Request, authorization: Optional[str] = Header(default=None),
+) -> None:
+    settings = request.app.state.settings
+    expected = settings.inference_api_key or (settings.master_api_key if settings.dry_run else "")
+    if not expected or (not settings.dry_run and (
+        expected == settings.master_api_key or not settings.master_api_key
+        or settings.master_api_key in _EXAMPLE_ADMIN_KEYS
+    )):
+        raise HTTPException(status_code=503, detail="Configure uma INFERENCE_API_KEY distinta da chave administrativa.")
     verify_api_key(expected, authorization)

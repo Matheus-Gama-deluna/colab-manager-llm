@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 
 from colab_orchestrator.api import router as api_router
 from colab_orchestrator.budget_watchdog import BudgetWatchdog
+from colab_orchestrator.catalog import router as catalog_router
 from colab_orchestrator.colab_driver import ColabDriver
 from colab_orchestrator.config import Settings
 from colab_orchestrator.db import Repository
 from colab_orchestrator.gateway import router as openai_router
 from colab_orchestrator.orchestrator import Orchestrator
+from colab_orchestrator.panel_chat import router as panel_chat_router
 from colab_orchestrator.security import SecretVault
 from colab_orchestrator.web import router as web_router
 
@@ -25,7 +29,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         fallback_key_file=cfg.data_dir / ".vault.key",
     )
     driver = ColabDriver(cfg)
-    orchestrator = Orchestrator(settings=cfg, repo=repo, driver=driver, vault=vault)
+    orchestrator = Orchestrator(settings=cfg, repo=repo, driver=driver)
     watchdog = BudgetWatchdog(orchestrator)
 
     app = FastAPI(
@@ -40,8 +44,11 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     app.state.orchestrator = orchestrator
     app.state.watchdog = watchdog
 
+    app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
     app.include_router(web_router)
     app.include_router(api_router)
+    app.include_router(catalog_router)
+    app.include_router(panel_chat_router)
     app.include_router(openai_router)
 
     @app.get("/health")
@@ -56,7 +63,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
     @app.on_event("shutdown")
     async def on_shutdown() -> None:
         await watchdog.stop()
-        await driver.stop_ssh_tunnel()
+        await orchestrator.shutdown()
 
     return app
 

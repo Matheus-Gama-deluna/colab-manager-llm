@@ -299,7 +299,7 @@ dependencies = [
 requires-dist = [
     { name = "cryptography", specifier = ">=43.0.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
-    { name = "google-colab-cli" },
+    { name = "google-colab-cli", specifier = "==0.8.0" },
     { name = "httpx", specifier = ">=0.27.0" },
     { name = "jinja2", specifier = ">=3.1.4" },
     { name = "python-multipart", specifier = ">=0.0.12" },

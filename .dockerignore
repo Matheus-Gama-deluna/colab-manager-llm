@@ -6,6 +6,7 @@
 .config
 .ssh
 data
+credentials
 work
 outputs
 **/resultados-colab
@@ -15,3 +16,6 @@ outputs
 **/*.sqlite*
 **/.vault.key
 **/*.pem
+**/*.key
+**/id_ed25519
+**/id_rsa

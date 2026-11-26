@@ -14,7 +14,7 @@ O roteiro de 128 mil tokens usa diretamente o `llama-server` CUDA em loopback, c
 
 ## ADR 04 · Tratar prontidão de inferência como uma condição própria
 
-Na T4, o primeiro chat curto levou mais de dois minutos para entregar o primeiro token após o carregamento. A próxima validação do gateway deve exigir uma inferência curta bem-sucedida antes de anunciar `READY`, além de medir separadamente provisionamento, bootstrap e aquecimento.
+Na T4, o primeiro chat curto levou mais de dois minutos para entregar o primeiro token após o carregamento. O gateway exige uma inferência curta bem-sucedida antes de anunciar `READY`. A validação real deve medir separadamente provisionamento, bootstrap e aquecimento.
 
 ## ADR 05 · Preservar o cache ao longo de uma conversa
 

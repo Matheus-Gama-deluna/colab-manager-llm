@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
@@ -32,6 +34,40 @@ class TestOrchestratorAndGateway(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
 
+    def test_agent_control_and_openai_stream_use_separate_credentials(self) -> None:
+        app = create_app(replace(self.settings, inference_api_key="sk-agent-inference"))
+        inference_headers = {"Authorization": "Bearer sk-agent-inference"}
+        model = "qwen3.5-9b-l4-128k"
+        payload = {"model": model, "messages": [{"role": "user", "content": "Olá"}], "stream": True}
+        with TestClient(app) as client:
+            self.assertEqual(client.get("/v1/models", headers=self.headers).status_code, 401)
+            self.assertEqual(client.get("/api/status", headers=inference_headers).status_code, 401)
+            self.assertEqual(
+                client.post("/api/runtime/down", headers=inference_headers).status_code, 401,
+            )
+            models = client.get("/v1/models", headers=inference_headers).json()["data"]
+            self.assertIn(model, {entry["id"] for entry in models})
+            up = client.post("/api/runtime/up", headers=self.headers, json={"profile_slug": model})
+            self.assertEqual(up.status_code, 200)
+            self.assertEqual(up.json()["status"]["status"], "READY")
+            with client.stream("POST", "/v1/chat/completions", json=payload,
+                               headers={**inference_headers, "X-Session-Id": "agent-turn"}) as stream:
+                self.assertEqual(stream.status_code, 200)
+                self.assertTrue(stream.headers["content-type"].startswith("text/event-stream"))
+                events = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
+            self.assertEqual(events[-1], "[DONE]")
+            chunks = [json.loads(event) for event in events[:-1]]
+            self.assertTrue(all(chunk["object"] == "chat.completion.chunk" for chunk in chunks))
+            self.assertTrue(all(chunk["model"] == model for chunk in chunks))
+            self.assertEqual(chunks[0]["choices"][0]["delta"]["role"], "assistant")
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "stop")
+            response = client.post("/v1/chat/completions", json=payload,
+                                   headers={**inference_headers, "X-Session-Id": "another-agent"})
+            self.assertEqual(response.status_code, 409)
+            down = client.post("/api/runtime/down", headers=self.headers)
+            self.assertEqual(down.status_code, 200)
+            self.assertEqual(down.json()["status"]["status"], "SLEEPING")
+
     def test_dashboard_and_health(self) -> None:
         resp = self.client.get("/health")
         self.assertEqual(resp.status_code, 200)
@@ -40,6 +76,10 @@ class TestOrchestratorAndGateway(unittest.TestCase):
         html = self.client.get("/")
         self.assertEqual(html.status_code, 200)
         self.assertIn("Colab LLM Orchestrator", html.text)
+        self.assertNotIn("cdn.tailwindcss.com", html.text)
+        stylesheet = self.client.get("/static/panel.css")
+        self.assertEqual(stylesheet.status_code, 200)
+        self.assertIn("text/css", stylesheet.headers["content-type"])
 
     def test_v1_models_always_lists_catalog_even_when_sleeping(self) -> None:
         unauth = self.client.get("/v1/models")
@@ -97,7 +137,7 @@ class TestOrchestratorAndGateway(unittest.TestCase):
         self.assertEqual(unlock.status_code, 200)
         ok_swap = self.client.post(
             "/v1/chat/completions",
-            headers={**self.headers, "X-Session-Id": "other-client"},
+            headers={**self.headers, "X-Session-Id": "other-client", "X-Cold-Start-Policy": "blocking_wake"},
             json={
                 "model": "gemma4-31b-heretic",
                 "messages": [{"role": "user", "content": "agora vai"}],

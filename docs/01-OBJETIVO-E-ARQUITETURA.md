@@ -18,6 +18,6 @@ O último caminho descreve a integração experimental. As medições de context
 | Driver Colab | Executar o CLI para provisionar, transferir arquivos, consultar consumo e liberar sessões. |
 | Gateway | Listar perfis em `/v1/models` e encaminhar requisições para o engine quando disponível. |
 
-O ciclo atual passa por `SLEEPING`, `PROVISIONING`, `BOOTSTRAPPING`, `READY` e `DRAINING`. Erros podem levar ao estado `ERROR`. Perfis, configurações e eventos ficam no SQLite. O estado ativo do orquestrador é mantido em memória nesta versão.
+O ciclo atual passa por `SLEEPING`, `PROVISIONING`, `BOOTSTRAPPING`, `READY` e `DRAINING`. Erros podem levar ao estado `ERROR`. O SQLite guarda perfis, configurações, eventos e a identidade do runtime para reconciliar alocações após reinícios. O estado transitório fica em memória. A operação suportada usa um único processo por banco e conta.
 
 No teste de contexto longo, separar servidor disponível, modelo pronto e cache preenchido fez diferença. O painel pode indicar uma preparação em curso enquanto a primeira inferência termina. O segundo turno se beneficia do mesmo prefixo e do mesmo slot no engine.

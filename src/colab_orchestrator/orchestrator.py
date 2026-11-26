@@ -3,21 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Optional
 
 import httpx
 
 from colab_orchestrator.bootstrap_builder import (
-    build_llama_swap_yaml,
+    WORKER_ERROR,
+    WORKER_STARTED, build_llama_swap_yaml,
     build_worker_bootstrap_script,
 )
-from colab_orchestrator.colab_driver import ColabDriver, ColabDriverError, UsageSnapshot
+from colab_orchestrator.colab_driver import (
+    ColabAllocationRejected, ColabDriver, ColabDriverError, SessionAssignment, UsageSnapshot,
+)
 from colab_orchestrator.config import Settings
-from colab_orchestrator.db import ModelProfile, Repository, utc_now_iso
-from colab_orchestrator.security import SecretVault
+from colab_orchestrator.db import ManagedRuntime, ModelProfile, Repository, utc_now_iso
 
 
 class RuntimeStatus(str, Enum):
@@ -62,16 +65,14 @@ class Orchestrator:
         settings: Settings,
         repo: Repository,
         driver: ColabDriver,
-        vault: SecretVault,
     ) -> None:
         self.settings = settings
         self.repo = repo
         self.driver = driver
-        self.vault = vault
         self.state = RuntimeSnapshot(session_name=settings.colab_session_name)
         self._lifecycle_lock = asyncio.Lock()
         self._wake_task: Optional[asyncio.Task[None]] = None
-        self._ready_event = asyncio.Event()
+        self._closing = False
 
     @property
     def upstream_base_url(self) -> str:
@@ -117,70 +118,58 @@ class Orchestrator:
         }
 
     async def reconcile_on_startup(self) -> None:
-        """Detect and clean up orphaned Colab sessions left from a prior crash/restart."""
+        self.state.status = RuntimeStatus.DRAINING
         try:
-            sessions = await self.driver.list_sessions()
-            if self.settings.colab_session_name in sessions:
-                self.repo.add_event(
-                    "WARNING",
-                    "orchestrator",
-                    f"Sessão órfã '{self.settings.colab_session_name}' detectada no startup; encerrando para evitar consumo de CUs.",
-                )
-                await self.driver.stop_runtime(self.settings.colab_session_name)
+            await self.stop_runtime("reconciliação no startup")
         except Exception as exc:
-            self.repo.add_event(
-                "WARNING",
-                "orchestrator",
-                f"Não foi possível reconciliar sessões no startup: {exc}",
-            )
+            self.state.last_error = str(exc)
+            self.repo.add_event("WARNING", "orchestrator", f"Reconciliação pendente: {exc}")
         await self.refresh_usage()
+
+    @staticmethod
+    def _named_assignment(assignments: list[SessionAssignment], name: str) -> Optional[SessionAssignment]:
+        matches = [entry for entry in assignments if entry.name == name]
+        if len(matches) > 1:
+            raise ColabDriverError(f"Mais de um runtime usa o nome {name!r}.")
+        return matches[0] if matches else None
 
     async def refresh_usage(self) -> Optional[UsageSnapshot]:
         try:
-            snap = await self.driver.get_usage()
-            self.state.usage_balance_cu = snap.balance_cu
-            self.state.usage_burn_rate = snap.burn_rate_cu_per_hour
+            snapshot = await self.driver.get_usage()
+            if snapshot.balance_cu is None or not math.isfinite(snapshot.balance_cu):
+                raise ColabDriverError("Saldo de CUs indisponível na resposta do CLI.")
+            self.state.usage_balance_cu = snapshot.balance_cu
+            self.state.usage_burn_rate = snapshot.burn_rate_cu_per_hour
             self.state.usage_updated_at = utc_now_iso()
-            return snap
+            return snapshot
         except Exception as exc:
             self.repo.add_event("WARNING", "budget", f"Falha ao consultar colab usage: {exc}")
             return None
 
-    def _check_budget_cap(self) -> None:
-        cfg = self.repo.get_config()
-        if (
-            self.state.usage_balance_cu is not None
-            and self.state.usage_balance_cu < cfg.cu_hard_cap_min_balance
-        ):
-            raise BudgetCapExceededError(
-                f"Saldo de Compute Units ({self.state.usage_balance_cu:.1f} CU) abaixo do Hard Cap configurado ({cfg.cu_hard_cap_min_balance:.1f} CU)."
-            )
+    def check_known_budget(self) -> None:
+        minimum = self.repo.get_config().cu_hard_cap_min_balance
+        balance = self.state.usage_balance_cu
+        if balance is not None and balance < minimum:
+            raise BudgetCapExceededError(f"Saldo de {balance:.1f} CU abaixo do Hard Cap de {minimum:.1f} CU.")
 
-    def acquire_or_validate_session_lock(
-        self,
-        requested_model: str,
-        session_id: Optional[str],
-    ) -> None:
-        """Prevent secondary clients from triggering a model swap and wiping active KV cache."""
-        cfg = self.repo.get_config()
-        if cfg.session_lock_ttl_minutes <= 0:
+    async def _check_allocation_budget(self) -> None:
+        if not self.settings.dry_run or self.state.usage_balance_cu is None:
+            if await self.refresh_usage() is None:
+                raise BudgetCapExceededError("Saldo de CUs sem confirmação recente. Provisionamento suspenso.")
+        self.check_known_budget()
+
+    def acquire_or_validate_session_lock(self, session_id: Optional[str]) -> None:
+        ttl = self.repo.get_config().session_lock_ttl_minutes
+        if ttl <= 0:
             return
         now = time.time()
-        lock_active = (
-            self.state.locked_until_ts > now
-            and self.state.active_profile_slug is not None
-            and self.state.status == RuntimeStatus.READY
-        )
-        if lock_active and requested_model != self.state.active_profile_slug:
-            if not session_id or session_id != self.state.locked_session_id:
-                raise SessionLockConflictError(
-                    f"GPU travada no modelo '{self.state.active_profile_slug}' pela sessão ativa "
-                    f"(restam {int(self.state.locked_until_ts - now)}s). Evitando limpeza do KV cache."
-                )
-
+        if self.state.locked_until_ts > now and self.state.locked_session_id != session_id:
+            raise SessionLockConflictError(
+                f"GPU reservada por outra sessão por mais {math.ceil(self.state.locked_until_ts - now)}s."
+            )
         if session_id:
             self.state.locked_session_id = session_id
-            self.state.locked_until_ts = now + (cfg.session_lock_ttl_minutes * 60)
+            self.state.locked_until_ts = now + ttl * 60
 
     def release_session_lock(self) -> None:
         self.state.locked_session_id = None
@@ -189,214 +178,265 @@ class Orchestrator:
     def mark_activity(self) -> None:
         self.state.last_activity_ts = time.time()
 
-    def trigger_background_wake(
-        self,
-        profile_slug: Optional[str] = None,
-        gpu_override: Optional[str] = None,
-    ) -> None:
-        """Start provisioning in background if sleeping/errored (non-blocking)."""
-        if self.state.status in {
-            RuntimeStatus.PROVISIONING,
-            RuntimeStatus.BOOTSTRAPPING,
-            RuntimeStatus.READY,
+    def can_serve(self, slug: str) -> bool:
+        return (
+            not self._closing and self.state.status == RuntimeStatus.READY
+            and self.state.active_profile_slug == slug and self.driver.is_tunnel_alive()
+        )
+
+    def trigger_background_wake(self, profile_slug: Optional[str] = None) -> None:
+        if self._closing or self.state.status in {
+            RuntimeStatus.PROVISIONING, RuntimeStatus.BOOTSTRAPPING, RuntimeStatus.DRAINING,
         }:
             return
         if self._wake_task and not self._wake_task.done():
             return
-        self._wake_task = asyncio.create_task(
-            self.ensure_ready(profile_slug=profile_slug, gpu_override=gpu_override)
+        self._wake_task = asyncio.create_task(self._background_wake(profile_slug))
+
+    async def _background_wake(self, profile_slug: Optional[str]) -> None:
+        try:
+            await self.ensure_ready(profile_slug)
+        except Exception as exc:
+            self.repo.add_event("WARNING", "orchestrator", f"Aquecimento pendente: {exc}")
+
+    async def _connect_tunnel(self, name: str) -> None:
+        tracked = self.repo.get_managed_runtime(self.settings.dry_run)
+        current = self._named_assignment(await self.driver.list_assignments(), name)
+        if not tracked or not current or current.endpoint != tracked.endpoint:
+            raise ColabDriverError("O túnel requer um runtime identificado pelo gerenciador.")
+        await self.driver.start_ssh_tunnel(
+            name, local_port=self.settings.tunnel_local_port, remote_port=self.settings.remote_llama_swap_port,
         )
+        if not self.settings.dry_run:
+            await self._wait_for_upstream_health()
 
     async def ensure_ready(
-        self,
-        profile_slug: Optional[str] = None,
-        gpu_override: Optional[str] = None,
+        self, profile_slug: Optional[str] = None, gpu_override: Optional[str] = None,
     ) -> ModelProfile:
-        """Provision and bootstrap a Colab runtime for the target profile."""
-        profile = (
-            self.repo.get_profile(profile_slug)
-            if profile_slug
-            else self.repo.get_default_profile()
-        )
+        profile = self.repo.get_profile(profile_slug) if profile_slug else self.repo.get_default_profile()
         if profile is None or not profile.enabled:
             raise ValueError(f"Perfil de modelo '{profile_slug}' não encontrado ou desabilitado.")
-
-        # Fast path: already ready and tunnel healthy
-        if self.state.status == RuntimeStatus.READY and self.driver.is_tunnel_alive():
-            if self.state.active_profile_slug == profile.slug and not gpu_override:
-                self.mark_activity()
-                return profile
-            # Same GPU can hot-swap inside llama-swap without recreating the Colab VM
-            if not gpu_override or gpu_override.upper() == self.state.active_gpu:
-                self.state.active_profile_slug = profile.slug
-                self.mark_activity()
-                self.repo.add_event(
-                    "INFO",
-                    "orchestrator",
-                    f"Hot-swap delegado ao llama-swap para '{profile.slug}' na GPU {self.state.active_gpu}.",
-                )
-                return profile
-
         async with self._lifecycle_lock:
-            # Re-check after acquiring lock
-            if (
-                self.state.status == RuntimeStatus.READY
-                and self.driver.is_tunnel_alive()
-                and (not gpu_override or gpu_override.upper() == self.state.active_gpu)
-            ):
-                self.state.active_profile_slug = profile.slug
+            if self._closing:
+                raise ColabDriverError("O gerenciador está encerrando.")
+            gpu_matches = not gpu_override or gpu_override.upper() == self.state.active_gpu
+            if self.can_serve(profile.slug) and gpu_matches:
                 self.mark_activity()
                 return profile
-
-            self._check_budget_cap()
-            self._ready_event.clear()
-            self.state.last_error = None
-
-            if self.state.status != RuntimeStatus.SLEEPING:
-                await self.driver.stop_runtime(self.state.session_name)
-
-            gpu_candidates: list[str] = []
-            if gpu_override:
-                gpu_candidates.append(gpu_override.upper())
-            else:
-                gpu_candidates.append(profile.preferred_gpu.upper())
-                if profile.fallback_gpu and profile.fallback_gpu.upper() not in gpu_candidates:
-                    gpu_candidates.append(profile.fallback_gpu.upper())
-
-            self.state.status = RuntimeStatus.PROVISIONING
-            chosen_gpu: Optional[str] = None
-            last_exc: Optional[Exception] = None
-
-            for gpu in gpu_candidates:
+            if (self.state.status == RuntimeStatus.READY and gpu_matches
+                    and self.state.active_profile_slug == profile.slug):
+                self.state.status = RuntimeStatus.BOOTSTRAPPING
                 try:
-                    self.repo.add_event(
-                        "INFO",
-                        "colab",
-                        f"Provisionando runtime '{self.state.session_name}' com GPU {gpu} para '{profile.slug}'...",
-                    )
-                    await self.driver.create_runtime(self.state.session_name, gpu=gpu)
-                    chosen_gpu = gpu
-                    break
-                except ColabDriverError as exc:
-                    last_exc = exc
-                    self.repo.add_event(
-                        "WARNING",
-                        "colab",
-                        f"GPU {gpu} indisponível ({exc}). Tentando fallback...",
-                    )
-
-            if chosen_gpu is None:
-                self.state.status = RuntimeStatus.ERROR
-                self.state.last_error = str(last_exc or "Nenhuma GPU disponível.")
-                raise ColabDriverError(self.state.last_error)
+                    await self._connect_tunnel(self.state.session_name)
+                except (Exception, asyncio.CancelledError) as exc:
+                    await self._recover_failed_start(exc)
+                    raise
+                self.state.status = RuntimeStatus.READY
+                self.mark_activity()
+                return profile
 
             try:
+                await self._check_allocation_budget()
+            except BudgetCapExceededError:
+                if self.state.status in {RuntimeStatus.SLEEPING, RuntimeStatus.ERROR}:
+                    self.release_session_lock()
+                raise
+            if self.state.status == RuntimeStatus.DRAINING or self.repo.get_managed_runtime(self.settings.dry_run):
+                await self._release_owned("preparação do próximo runtime")
+                await self._check_allocation_budget()
+            name = self.settings.colab_session_name
+            self.state.session_name = name
+            self.state.last_error = None
+            candidates = [gpu_override.upper()] if gpu_override else [profile.preferred_gpu.upper()]
+            if not gpu_override and profile.fallback_gpu and profile.fallback_gpu.upper() not in candidates:
+                candidates.append(profile.fallback_gpu.upper())
+            try:
+                gpu = await self._allocate(name, candidates)
                 self.state.status = RuntimeStatus.BOOTSTRAPPING
-                self.state.active_gpu = chosen_gpu
+                self.state.active_gpu = gpu
                 cfg = self.repo.get_config()
-                hf_token = (
-                    self.vault.decrypt(cfg.hf_token_encrypted)
-                    if cfg.hf_token_encrypted
-                    else self.settings.initial_hf_token
+                swap_config = build_llama_swap_yaml([profile], idle_unload_seconds=0)
+                await self.driver.upload_text_file(name, "/content/llama-swap.yaml", swap_config)
+                script = build_worker_bootstrap_script(
+                    profile, self.settings.remote_llama_swap_port, cfg.max_nvme_models_gb,
                 )
-
-                all_profiles = self.repo.list_profiles(enabled_only=True)
-                swap_yaml = build_llama_swap_yaml(
-                    all_profiles,
-                    idle_unload_seconds=cfg.idle_ttl_seconds_for_gpu(chosen_gpu),
-                )
-                await self.driver.upload_text_file(
-                    self.state.session_name,
-                    "/content/llama-swap.yaml",
-                    swap_yaml,
-                )
-
-                bootstrap_py = build_worker_bootstrap_script(
-                    target_profile=profile,
-                    remote_port=self.settings.remote_llama_swap_port,
-                    max_nvme_gb=cfg.max_nvme_models_gb,
-                    hf_token=hf_token,
-                )
-                self.repo.add_event(
-                    "INFO",
-                    "bootstrap",
-                    f"Hidratando '{profile.slug}' via Hugging Face (hf_xet) e iniciando llama-swap...",
-                )
-                await self.driver.exec_python(
-                    self.state.session_name,
-                    bootstrap_py,
-                    timeout=600,
-                )
-
-                await self.driver.start_ssh_tunnel(
-                    self.state.session_name,
-                    local_port=self.settings.tunnel_local_port,
-                    remote_port=self.settings.remote_llama_swap_port,
-                )
-
+                output = await self.driver.exec_python(name, script, timeout=600)
+                if not self.settings.dry_run and WORKER_STARTED not in output.splitlines():
+                    diagnostic = next(
+                        (line.removeprefix(WORKER_ERROR).strip() for line in output.splitlines()
+                         if line.startswith(WORKER_ERROR)),
+                        None,
+                    )
+                    raise ColabDriverError(diagnostic or "O kernel não confirmou o início do worker.")
+                await self._connect_tunnel(name)
                 if not self.settings.dry_run:
-                    await self._wait_for_upstream_health(timeout=45)
-
+                    await self._warm_model(profile.slug)
                 self.state.status = RuntimeStatus.READY
                 self.state.active_profile_slug = profile.slug
                 self.state.started_at = utc_now_iso()
                 self.mark_activity()
-                self._ready_event.set()
-                self.repo.add_event(
-                    "INFO",
-                    "orchestrator",
-                    f"Runtime READY na GPU {chosen_gpu} servindo '{profile.slug}' em {self.upstream_base_url}.",
-                )
+                self.repo.add_event("INFO", "orchestrator", f"Modelo '{profile.slug}' pronto na GPU {gpu}.")
                 return profile
-            except Exception as exc:
-                self.state.status = RuntimeStatus.ERROR
-                self.state.last_error = str(exc)
-                self.repo.add_event(
-                    "ERROR",
-                    "bootstrap",
-                    f"Erro durante bootstrap ({exc}). Encerrando runtime para proteger CUs.",
-                )
-                try:
-                    await self.driver.stop_runtime(self.state.session_name)
-                except Exception:
-                    pass
+            except (Exception, asyncio.CancelledError) as exc:
+                await self._recover_failed_start(exc)
                 raise
 
-    async def _wait_for_upstream_health(self, timeout: int = 45) -> None:
-        deadline = time.time() + timeout
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            while time.time() < deadline:
+    async def _allocate(self, name: str, candidates: list[str]) -> str:
+        last_error = None
+        for gpu in candidates:
+            before = await self.driver.list_assignments()
+            if self._named_assignment(before, name):
+                raise ColabDriverError(f"Já existe um runtime ativo com o nome {name!r}.")
+            tracked = ManagedRuntime(name, previous_endpoints=tuple(entry.endpoint for entry in before),
+                                     settle_until=time.time() + 240)
+            self.repo.save_managed_runtime(self.settings.dry_run, tracked)
+            self.state.status = RuntimeStatus.PROVISIONING
+            self.repo.add_event("INFO", "colab", f"Provisionando '{name}' com GPU {gpu}.")
+            try:
+                await self.driver.create_runtime(name, gpu=gpu)
+            except ColabAllocationRejected as exc:
+                self.repo.save_managed_runtime(self.settings.dry_run, replace(tracked, settle_until=0))
+                await self._release_owned("alocação recusada")
+                last_error = exc
+                if gpu != candidates[-1]:
+                    await self._check_allocation_budget()
+                continue
+            current = self._named_assignment(await self.driver.list_assignments(), name)
+            if current is None or current.endpoint in tracked.previous_endpoints:
+                raise ColabDriverError("O CLI não confirmou a identidade do novo runtime.")
+            self.repo.save_managed_runtime(self.settings.dry_run, replace(tracked, endpoint=current.endpoint))
+            return gpu
+        raise last_error or ColabDriverError("Nenhuma GPU disponível.")
+
+    async def _recover_failed_start(self, error: BaseException) -> None:
+        self.release_session_lock()
+        try:
+            await self._release_owned("falha de preparação")
+        except Exception as cleanup_error:
+            self.repo.add_event("WARNING", "orchestrator", f"Liberação pendente: {cleanup_error}")
+        else:
+            if not isinstance(error, asyncio.CancelledError):
+                self.state.status = RuntimeStatus.ERROR
+                self.state.last_error = str(error)
+        if not isinstance(error, asyncio.CancelledError):
+            self.repo.add_event("ERROR", "bootstrap", str(error))
+
+    async def _wait_for_upstream_health(self, timeout: float = 45) -> None:
+        deadline = time.monotonic() + timeout
+        diagnostic = "Sem resposta do worker."
+        async with httpx.AsyncClient(timeout=5.0, trust_env=False) as client:
+            while time.monotonic() < deadline:
+                if error := await self.driver.tunnel_exit_error():
+                    raise ColabDriverError(error)
                 try:
-                    resp = await client.get(f"{self.upstream_base_url}/running")
-                    if resp.status_code < 500:
+                    response = await client.get(f"{self.upstream_base_url}/health")
+                    if response.status_code == 200:
                         return
-                except httpx.HTTPError:
-                    pass
-                await asyncio.sleep(1.5)
-        raise ColabDriverError(
-            f"llama-swap não respondeu no túnel local {self.upstream_base_url} em {timeout}s."
-        )
+                    diagnostic = f"HTTP {response.status_code}."
+                except httpx.HTTPError as exc:
+                    diagnostic = f"{type(exc).__name__}: {exc}"
+                await asyncio.sleep(min(1.5, max(0, deadline - time.monotonic())))
+        raise ColabDriverError(f"O healthcheck do worker não confirmou disponibilidade. {diagnostic}")
 
-    async def stop_runtime(self, reason: str = "manual") -> None:
-        async with self._lifecycle_lock:
-            if self.state.status == RuntimeStatus.SLEEPING:
-                return
-            self.state.status = RuntimeStatus.DRAINING
-            self.repo.add_event(
-                "INFO",
-                "orchestrator",
-                f"Encerrando runtime ({reason})...",
+    async def _warm_model(self, slug: str) -> None:
+        timeout = httpx.Timeout(float(self.settings.blocking_wake_timeout_seconds), connect=5.0)
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            response = await client.post(
+                f"{self.upstream_base_url}/v1/chat/completions",
+                json={"model": slug, "messages": [{"role": "user", "content": "Reply with OK."}],
+                      "max_tokens": 16, "stream": False, "temperature": 0,
+                      "chat_template_kwargs": {"enable_thinking": False}},
             )
-            # Brief drain window for in-flight requests
-            drain_deadline = time.time() + 15.0
-            while self.state.in_flight_requests > 0 and time.time() < drain_deadline:
-                await asyncio.sleep(0.5)
+            response.raise_for_status()
+            choices = response.json().get("choices") or []
+            content = choices[0].get("message", {}).get("content") if choices else None
+            if not isinstance(content, str) or not content.strip():
+                raise ColabDriverError("O modelo não devolveu conteúdo no aquecimento.")
 
-            await self.driver.stop_runtime(self.state.session_name)
+    async def _release_owned(self, reason: str) -> None:
+        simulated = self.settings.dry_run
+        runtime = self.repo.get_managed_runtime(simulated)
+        if runtime is None and self.state.status == RuntimeStatus.DRAINING:
+            # Adopt the configured alias for deployments upgraded from v0.1.
+            legacy = self._named_assignment(await self.driver.list_assignments(), self.settings.colab_session_name)
+            if legacy:
+                runtime = ManagedRuntime(legacy.name, legacy.endpoint)
+                self.repo.save_managed_runtime(simulated, runtime)
+        if runtime is None:
+            await self.driver.stop_ssh_tunnel()
             self.state.status = RuntimeStatus.SLEEPING
-            self.state.active_profile_slug = None
-            self.state.active_gpu = None
-            self.state.started_at = None
+            self.state.last_error = None
+            return
+
+        self.state.status = RuntimeStatus.DRAINING
+        self.state.session_name = runtime.session_name
+        try:
+            drain_deadline = time.monotonic() + 15.0
+            while self.state.in_flight_requests > 0 and time.monotonic() < drain_deadline:
+                await asyncio.sleep(0.5)
+            assignments = await self.driver.list_assignments()
+            named = self._named_assignment(assignments, runtime.session_name)
+            stop_error = None
+            if named is not None:
+                if ((runtime.endpoint is not None and runtime.endpoint != named.endpoint)
+                        or named.endpoint in runtime.previous_endpoints):
+                    raise ColabDriverError("A identidade do runtime mudou. Nenhuma sessão foi encerrada.")
+                if runtime.endpoint is None:
+                    runtime = replace(runtime, endpoint=named.endpoint)
+                    self.repo.save_managed_runtime(simulated, runtime)
+                try:
+                    await self.driver.stop_runtime(runtime.session_name)
+                except (ColabDriverError, OSError) as exc:
+                    stop_error = exc
+                assignments = await self.driver.list_assignments()
+            else:
+                await self.driver.stop_ssh_tunnel()
+            if any(entry.endpoint == runtime.endpoint or entry.name == runtime.session_name for entry in assignments):
+                raise ColabDriverError("Liberação do runtime ainda não confirmada.") from stop_error
+            if runtime.endpoint is None and (
+                time.time() < runtime.settle_until
+                or any(entry.name == "?" and entry.endpoint not in runtime.previous_endpoints for entry in assignments)
+            ):
+                raise ColabDriverError("Alocação anterior ainda sem identificação confirmada.")
+            self.repo.clear_managed_runtime(simulated)
+        except Exception as exc:
+            self.state.last_error = str(exc)
+            raise
+        self.state.status = RuntimeStatus.SLEEPING
+        self.state.active_profile_slug = None
+        self.state.active_gpu = None
+        self.state.started_at = None
+        self.state.last_error = None
+        self.repo.add_event("INFO", "orchestrator", f"Liberação do runtime confirmada ({reason}).")
+
+    async def stop_runtime(
+        self, reason: str = "manual", *, retry_only: bool = False, expected_start: Optional[str] = None,
+    ) -> None:
+        if not retry_only and expected_start is None:
+            await self._cancel_background_wake()
+        async with self._lifecycle_lock:
+            if retry_only and self.state.status != RuntimeStatus.DRAINING:
+                return
+            if expected_start is not None and (self.state.started_at != expected_start
+                                                or self.state.status != RuntimeStatus.READY):
+                return
+            await self._release_owned(reason)
             self.release_session_lock()
-            self._ready_event.clear()
-            self.repo.add_event("INFO", "orchestrator", f"Runtime desligado ({reason}). Custo = 0 CU.")
+
+    async def _cancel_background_wake(self) -> None:
+        task = self._wake_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+    async def shutdown(self) -> None:
+        self._closing = True
+        try:
+            await self.stop_runtime("desligamento do serviço")
+        except Exception as exc:
+            self.repo.add_event("ERROR", "orchestrator", f"Liberação pendente após desligamento: {exc}")
+        finally:
+            await self.driver.stop_ssh_tunnel()

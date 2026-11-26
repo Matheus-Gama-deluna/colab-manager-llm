@@ -3,6 +3,7 @@ services:
     build: .
     container_name: colab-llm-orchestrator
     restart: unless-stopped
+    stop_grace_period: 2m
     env_file:
       - .env
     environment:
@@ -10,12 +11,18 @@ services:
       - ORCHESTRATOR_PORT=8090
       - DATA_DIR=/app/data
       - DATABASE_PATH=/app/data/orchestrator.db
+      - GOOGLE_APPLICATION_CREDENTIALS=/run/colab-gcloud/application_default_credentials.json
     ports:
       # Exposto apenas em loopback do VPS para Hermes Agent / OmniRouter locais
       - "127.0.0.1:8090:8090"
     volumes:
       - ./data:/app/data
-      # Compartilha credenciais/sessões do google-colab-cli e chave SSH do host
-      - ${HOME}/.config/colab-cli:/root/.config/colab-cli
-      - ${HOME}/.config/gcloud:/root/.config/gcloud:ro
-      - ${HOME}/.ssh:/root/.ssh:ro
+      - ./data/colab-cli:/root/.config/colab-cli
+      - ./credentials/gcloud:/run/colab-gcloud:ro
+      - ./credentials/ssh:/run/colab-ssh:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+      start_period: 15s

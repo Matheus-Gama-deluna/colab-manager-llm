@@ -4,7 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>{% block title %}Colab LLM Orchestrator{% endblock %}</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="{{ url_for('static', path='panel.css') }}" />
+<link rel="stylesheet" href="/static/pilot.css">
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-screen antialiased">
   <header class="border-b border-slate-800 bg-slate-900/70 backdrop-blur">

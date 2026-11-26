@@ -1,0 +1,61 @@
+name: Validação Linux e Docker
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build e testes da imagem Linux
+        run: |
+          mkdir -p credentials/gcloud credentials/ssh data/colab-cli
+          cat >.env <<'EOF'
+          DRY_RUN=true
+          COLAB_AUTH=adc
+          MASTER_API_KEY=sk-ci-colab-control-fixture
+          INFERENCE_API_KEY=sk-ci-colab-inference-fixture
+          EOF
+          docker compose config --quiet
+          docker compose build
+          docker compose run --rm --no-deps -v "$PWD/tests:/app/tests:ro" colab-orchestrator python -m unittest discover -s tests
+      - name: Subir Compose e testar controle e inferência
+        run: |
+          docker compose up -d --wait --wait-timeout 90
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          def call(path, key=None, payload=None):
+              headers = {"Content-Type": "application/json"}
+              if key:
+                  headers["Authorization"] = "Bearer " + key
+              body = json.dumps(payload).encode() if payload is not None else None
+              request = urllib.request.Request("http://127.0.0.1:8090" + path, headers=headers, data=body)
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  return response.headers.get_content_type(), response.read()
+
+          admin = "sk-ci-colab-control-fixture"
+          inference = "sk-ci-colab-inference-fixture"
+          model = "qwen3.5-4b-t4-128k"
+          assert json.loads(call("/health")[1])["runtime"] == "SLEEPING"
+          assert json.loads(call("/api/runtime/up", admin, {"profile_slug": model})[1])["status"]["status"] == "READY"
+          mime, stream = call("/v1/chat/completions", inference, {
+              "model": model, "messages": [{"role": "user", "content": "Olá"}], "stream": True,
+          })
+          assert mime == "text/event-stream" and b"[DONE]" in stream
+          assert json.loads(call("/api/runtime/down", admin, {})[1])["status"]["status"] == "SLEEPING"
+          PY
+      - name: Mostrar logs em caso de erro
+        if: failure()
+        run: docker compose logs --tail=100
+      - name: Encerrar o Compose
+        if: always()
+        run: docker compose down

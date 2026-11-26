@@ -38,7 +38,7 @@
 
     <div class="flex flex-wrap items-center gap-3 pt-2">
       <select id="wakeProfileSelect" class="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-100">
-        {% for p in profiles %}
+        {% for p in profiles if p.enabled %}
         <option value="{{ p.slug }}" {% if p.is_default %}selected{% endif %}>{{ p.display_name }} ({{ p.preferred_gpu }})</option>
         {% endfor %}
       </select>
@@ -61,6 +61,9 @@
         Abrir llama-swap UI ↗
       </a>
     </div>
+    {% if status.last_error %}
+    <p class="text-sm text-amber-100" role="status">{{ status.last_error }}</p>
+    {% endif %}
     <p id="actionFeedback" class="text-xs text-slate-400"></p>
   </section>
 
@@ -110,14 +113,76 @@
       </div>
       <div>
         <label class="block text-slate-400 mb-1">
-          Hugging Face Token ({% if config.has_hf_token %}salvo no cofre{% else %}não configurado{% endif %})
+          Token local de simulação ({% if config.has_hf_token %}salvo no cofre{% else %}não configurado{% endif %})
         </label>
-        <input name="hf_token" type="password" placeholder="hf_... (deixe em branco para manter)"
+        <input name="hf_token" type="password" {% if not status.dry_run %}disabled{% endif %} placeholder="hf_... (deixe em branco para manter)"
                class="w-full bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
       </div>
       <button type="submit" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-medium py-2 rounded-lg">
         Salvar Configurações
       </button>
+    </form>
+  </section>
+
+
+  <section class="pilot-panel" aria-labelledby="pilot-title">
+    <div class="pilot-heading">
+      <div>
+        <h2 id="pilot-title">Chat no Colab</h2>
+        <p id="pilot-runtime" aria-live="polite">Informe a chave de administração para carregar o chat.</p>
+      </div>
+      <div class="pilot-actions">
+        <button id="pilot-start" type="button" disabled>Ligar perfil da conversa</button>
+        <button id="pilot-unlock" type="button" hidden>Desbloquear sessão</button>
+      </div>
+    </div>
+    <div class="pilot-layout">
+      <aside aria-label="Conversas">
+        <label for="pilot-model">Modelo da nova conversa</label>
+        <select id="pilot-model" disabled></select>
+        <p id="pilot-profile" class="pilot-muted"></p>
+        <button id="pilot-new" type="button" class="pilot-primary" disabled>Nova conversa</button>
+        <div id="pilot-conversations" class="pilot-conversations"></div>
+      </aside>
+      <div>
+        <div class="pilot-heading pilot-thread-heading">
+          <strong id="pilot-thread-title">Selecione ou crie uma conversa</strong>
+          <div class="pilot-actions">
+            <label id="pilot-search-label" hidden><input id="pilot-search" type="checkbox"> Busca web automática</label>
+            <button id="pilot-delete" class="pilot-delete" type="button" hidden>Apagar conversa</button>
+          </div>
+        </div>
+        <div id="pilot-messages" class="pilot-messages" aria-label="Mensagens" tabindex="0">
+          <p class="pilot-muted">As mensagens da conversa aparecem aqui.</p>
+        </div>
+        <form id="pilot-compose" class="pilot-compose">
+          <label for="pilot-text">Mensagem</label>
+          <textarea id="pilot-text" rows="3" maxlength="4000000" disabled placeholder="Digite sua mensagem"></textarea>
+          <div class="pilot-actions">
+            <button id="pilot-send" type="submit" class="pilot-primary" disabled>Enviar</button>
+            <button id="pilot-stop" type="button" hidden>Parar resposta</button>
+          </div>
+        </form>
+        <p id="pilot-feedback" class="pilot-feedback" role="status"></p>
+      </div>
+    </div>
+  </section>
+
+  <section class="pilot-panel" aria-labelledby="pilot-import-title">
+    <h2 id="pilot-import-title">Importar GGUF do Hugging Face</h2>
+    <form id="pilot-preview-form" class="pilot-preview-form">
+      <div><label for="pilot-url">Link para um arquivo GGUF público</label>
+      <input id="pilot-url" type="url" required placeholder="https://huggingface.co/…/blob/main/modelo.gguf"></div>
+      <button type="submit">Conferir arquivo</button>
+    </form>
+    <p id="pilot-import-feedback" class="pilot-feedback" role="status"></p>
+    <form id="pilot-import-form" class="pilot-import-form" hidden>
+      <div><label for="pilot-slug">Identificador</label><input id="pilot-slug" required maxlength="80"></div>
+      <div><label for="pilot-name">Nome</label><input id="pilot-name" required maxlength="120"></div>
+      <div><label for="pilot-gpu">GPU</label><select id="pilot-gpu"><option>L4</option><option>T4</option><option>A100</option></select></div>
+      <div><label for="pilot-context">Contexto em tokens</label><input id="pilot-context" type="number" min="4096" max="262144" value="32768" required></div>
+      <div><label for="pilot-cache">Cache K/V</label><select id="pilot-cache"><option>q8_0</option><option>q4_0</option><option>f16</option></select></div>
+      <button type="submit" class="pilot-primary">Adicionar como experimental</button>
     </form>
   </section>
 
@@ -132,16 +197,20 @@
             <th class="py-2 pr-3">Repositório HF</th>
             <th class="py-2 pr-3">GPU</th>
             <th class="py-2 pr-3">Contexto</th>
+            <th class="py-2 pr-3">Cache K/V</th>
+            <th class="py-2 pr-3">Validação</th>
             <th class="py-2">Ações</th>
           </tr>
         </thead>
-        <tbody class="divide-y divide-slate-800/70">
+        <tbody id="pilot-catalog-rows" class="divide-y divide-slate-800/70">
           {% for p in profiles %}
           <tr>
             <td class="py-2.5 pr-3 font-mono text-indigo-300">{{ p.slug }}</td>
             <td class="py-2.5 pr-3 text-slate-300">{{ p.hf_repo }} <span class="text-slate-500">({{ p.hf_filename }})</span></td>
             <td class="py-2.5 pr-3">{{ p.preferred_gpu }}{% if p.fallback_gpu %} → {{ p.fallback_gpu }}{% endif %}</td>
             <td class="py-2.5 pr-3">{{ p.context_length }}</td>
+            <td class="py-2.5 pr-3">{{ p.kv_cache_type }}</td>
+            <td class="py-2.5 pr-3">{% if p.validation == "gateway_verified" %}Validado pelo gateway{% elif p.validation == "engine_benchmark" %}Benchmark no motor{% else %}Experimental{% endif %}</td>
             <td class="py-2.5">
               <button onclick="deleteProfile('{{ p.slug }}')" class="text-rose-400 hover:underline">Remover</button>
             </td>
@@ -182,8 +251,10 @@
   colab:
     api: {{ base_url }}
     key_env: COLAB_ORCHESTRATOR_KEY
+    transport: chat_completions
+    session_affinity_header: X-Session-Id
     default_model: {{ default_model }}
-    context_length: 65536</pre>
+    context_length: {{ default_context_length }}</pre>
     </div>
   </section>
 
@@ -206,8 +277,9 @@
 
 <script>
 const keyInput = document.getElementById('apiKeyInput');
-keyInput.value = localStorage.getItem('colab_orch_key') || '';
-keyInput.addEventListener('change', () => localStorage.setItem('colab_orch_key', keyInput.value));
+localStorage.removeItem('colab_orch_key');
+keyInput.value = sessionStorage.getItem('colab_orch_key') || '';
+keyInput.addEventListener('change', () => sessionStorage.setItem('colab_orch_key', keyInput.value));
 
 function authHeaders() {
   return {
@@ -232,21 +304,21 @@ async function wakeRuntime() {
   });
   const data = await resp.json();
   setFeedback(resp.ok ? 'Runtime pronto: ' + data.profile : 'Erro: ' + (data.detail || resp.status));
-  setTimeout(() => location.reload(), 800);
+  if (window.refreshPilotStatus) void window.refreshPilotStatus();
 }
 
 async function stopRuntime() {
   setFeedback('Encerrando runtime...');
   const resp = await fetch('/api/runtime/down', { method: 'POST', headers: authHeaders() });
   setFeedback(resp.ok ? 'Runtime desligado (0 CU).' : 'Erro ao desligar.');
-  setTimeout(() => location.reload(), 800);
+  if (window.refreshPilotStatus) void window.refreshPilotStatus();
 }
 
 async function refreshUsage() {
   setFeedback('Consultando colab usage...');
   const resp = await fetch('/api/usage/refresh', { method: 'POST', headers: authHeaders() });
   setFeedback(resp.ok ? 'Saldo atualizado.' : 'Erro ao consultar saldo.');
-  setTimeout(() => location.reload(), 600);
+  if (window.refreshPilotStatus) void window.refreshPilotStatus();
 }
 
 async function saveSettings(e) {
@@ -287,4 +359,5 @@ async function deleteProfile(slug) {
   if (resp.ok) location.reload();
 }
 </script>
+<script src="/static/pilot.js" defer></script>
 {% endblock %}

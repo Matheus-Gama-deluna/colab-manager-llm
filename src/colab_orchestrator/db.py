@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional
@@ -41,6 +42,9 @@ class ModelProfile:
     notes: str = ""
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+    hf_revision: Optional[str] = None
+    catalog_source: str = "manual"
+    file_size_bytes: Optional[int] = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -80,7 +84,38 @@ class OrchestratorConfig:
         }
 
 
+BASELINE_PROFILE = ModelProfile(
+    slug="qwen3.5-9b-l4-128k",
+    display_name="Qwen3.5 9B · L4 · 128k (Q4_K_M)",
+    hf_repo="unsloth/Qwen3.5-9B-GGUF",
+    hf_filename="Qwen3.5-9B-Q4_K_M.gguf",
+    hf_revision="3885219b6810b007914f3a7950a8d1b469d598a5",
+    preferred_gpu="L4",
+    fallback_gpu=None,
+    context_length=131072,
+    extra_args="--fit off --batch-size 2048 --ubatch-size 512 --no-context-shift",
+    extra_body_json='{"chat_template_kwargs":{"enable_thinking":false}}',
+    is_default=True,
+    catalog_source="preset",
+    notes="Combinação validada com llama-server direto; integração pelo gateway em validação.",
+)
+
+
+T4_BASELINE_PROFILE = replace(
+    BASELINE_PROFILE,
+    slug="qwen3.5-4b-t4-128k",
+    display_name="Qwen3.5 4B · T4 · 128k (Q4_K_M)",
+    hf_repo="unsloth/Qwen3.5-4B-GGUF",
+    hf_filename="Qwen3.5-4B-Q4_K_M.gguf",
+    hf_revision="e87f176479d0855a907a41277aca2f8ee7a09523",
+    preferred_gpu="T4",
+    is_default=False,
+)
+
+
 DEFAULT_PROFILES: list[ModelProfile] = [
+    BASELINE_PROFILE,
+    T4_BASELINE_PROFILE,
     ModelProfile(
         slug="qwen3.8-27b-abliterated",
         display_name="Qwen 3.8 27B Abliterated (Q4_K_M)",
@@ -94,8 +129,7 @@ DEFAULT_PROFILES: list[ModelProfile] = [
         kv_cache_type="q8_0",
         enable_jinja=True,
         tool_call_parser="hermes",
-        is_default=True,
-        notes="Padrão recomendado em L4 (24 GB): ~16.8 GB em Q4, multimodal, 64k+ para Hermes Agent.",
+        notes="Perfil experimental em L4 (24 GB): ~16.8 GB em Q4, multimodal, 64k+ para Hermes Agent.",
     ),
     ModelProfile(
         slug="gemma4-31b-heretic",
@@ -160,6 +194,14 @@ DEFAULT_PROFILES: list[ModelProfile] = [
 ]
 
 
+@dataclass(frozen=True)
+class ManagedRuntime:
+    session_name: str
+    endpoint: Optional[str] = None
+    previous_endpoints: tuple[str, ...] = ()
+    settle_until: float = 0.0
+
+
 class Repository:
     """Thread-safe SQLite repository using short-lived connections in WAL mode."""
 
@@ -203,7 +245,10 @@ class Repository:
                     enabled INTEGER NOT NULL DEFAULT 1,
                     notes TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    hf_revision TEXT,
+                    catalog_source TEXT NOT NULL DEFAULT 'manual',
+                    file_size_bytes INTEGER
                 );
 
                 CREATE TABLE IF NOT EXISTS app_settings (
@@ -219,6 +264,38 @@ class Repository:
                     updated_at TEXT NOT NULL
                 );
 
+                CREATE TABLE IF NOT EXISTS managed_runtimes (
+                    dry_run INTEGER PRIMARY KEY CHECK (dry_run IN (0, 1)),
+                    session_name TEXT NOT NULL,
+                    endpoint TEXT,
+                    previous_endpoints_json TEXT NOT NULL,
+                    settle_until REAL NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS panel_conversations (
+                    id TEXT PRIMARY KEY,
+                    profile_slug TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    search_enabled INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS panel_turns (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    conversation_id TEXT NOT NULL REFERENCES panel_conversations(id) ON DELETE CASCADE,
+                    request_id TEXT NOT NULL,
+                    user_text TEXT NOT NULL,
+                    assistant_text TEXT,
+                    sources_json TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL,
+                    attempt_id TEXT NOT NULL,
+                    started_at REAL NOT NULL,
+                    UNIQUE(conversation_id, request_id)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS panel_one_pending_turn
+                    ON panel_turns(conversation_id) WHERE status = 'pending';
+
                 CREATE TABLE IF NOT EXISTS event_logs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     level TEXT NOT NULL,
@@ -229,6 +306,22 @@ class Repository:
                 );
                 """
             )
+
+            conn.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(model_profiles)")}
+            upgrading = "hf_revision" not in columns
+            if upgrading:
+                conn.execute("ALTER TABLE model_profiles ADD COLUMN hf_revision TEXT")
+            adding_catalog = "catalog_source" not in columns
+            if adding_catalog:
+                conn.execute("ALTER TABLE model_profiles ADD COLUMN catalog_source TEXT NOT NULL DEFAULT 'manual'")
+                conn.executemany(
+                    """UPDATE model_profiles SET catalog_source = 'preset'
+                       WHERE slug = ? AND hf_repo = ? AND hf_filename = ?""",
+                    [(p.slug, p.hf_repo, p.hf_filename) for p in DEFAULT_PROFILES],
+                )
+            if "file_size_bytes" not in columns:
+                conn.execute("ALTER TABLE model_profiles ADD COLUMN file_size_bytes INTEGER")
 
             # Seed default settings row if missing
             row = conn.execute("SELECT id FROM app_settings WHERE id = 1").fetchone()
@@ -260,7 +353,15 @@ class Repository:
             count = conn.execute("SELECT COUNT(*) AS c FROM model_profiles").fetchone()["c"]
             if count == 0:
                 for profile in DEFAULT_PROFILES:
-                    self._insert_profile(conn, profile)
+                    self._insert_profile(conn, replace(profile, catalog_source="preset"))
+            elif upgrading and not conn.execute(
+                "SELECT 1 FROM model_profiles WHERE slug = ?", (BASELINE_PROFILE.slug,)
+            ).fetchone():
+                self._insert_profile(conn, replace(BASELINE_PROFILE, is_default=False))
+            if count and adding_catalog and not conn.execute(
+                "SELECT 1 FROM model_profiles WHERE slug = ?", (T4_BASELINE_PROFILE.slug,)
+            ).fetchone():
+                self._insert_profile(conn, T4_BASELINE_PROFILE)
 
     @staticmethod
     def _insert_profile(conn: sqlite3.Connection, p: ModelProfile) -> None:
@@ -270,8 +371,9 @@ class Repository:
                 slug, display_name, hf_repo, hf_filename, engine,
                 preferred_gpu, fallback_gpu, context_length, parallel_slots,
                 kv_cache_type, enable_jinja, tool_call_parser, extra_args,
-                extra_body_json, is_default, enabled, notes, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                extra_body_json, is_default, enabled, notes, created_at, updated_at, hf_revision,
+                catalog_source, file_size_bytes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 p.slug,
@@ -293,6 +395,9 @@ class Repository:
                 p.notes,
                 p.created_at,
                 p.updated_at,
+                p.hf_revision,
+                p.catalog_source,
+                p.file_size_bytes,
             ),
         )
 
@@ -318,6 +423,9 @@ class Repository:
             notes=row["notes"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
+            hf_revision=row["hf_revision"],
+            catalog_source=row["catalog_source"],
+            file_size_bytes=row["file_size_bytes"],
         )
 
     def list_profiles(self, enabled_only: bool = False) -> list[ModelProfile]:
@@ -343,10 +451,15 @@ class Repository:
             ).fetchone()
             return self._row_to_profile(row) if row else None
 
-    def upsert_profile(self, profile: ModelProfile) -> ModelProfile:
+    def upsert_profile(self, profile: ModelProfile, *, create_only: bool = False) -> ModelProfile:
         now = utc_now_iso()
         profile.updated_at = now
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if create_only and conn.execute(
+                "SELECT 1 FROM model_profiles WHERE slug = ?", (profile.slug,)
+            ).fetchone():
+                raise FileExistsError(profile.slug)
             if profile.is_default:
                 conn.execute("UPDATE model_profiles SET is_default = 0")
             existing = conn.execute(
@@ -361,7 +474,8 @@ class Repository:
                         preferred_gpu = ?, fallback_gpu = ?, context_length = ?,
                         parallel_slots = ?, kv_cache_type = ?, enable_jinja = ?,
                         tool_call_parser = ?, extra_args = ?, extra_body_json = ?,
-                        is_default = ?, enabled = ?, notes = ?, updated_at = ?
+                        is_default = ?, enabled = ?, notes = ?, updated_at = ?, hf_revision = ?,
+                        catalog_source = ?, file_size_bytes = ?
                     WHERE slug = ?
                     """,
                     (
@@ -382,6 +496,9 @@ class Repository:
                         int(profile.enabled),
                         profile.notes,
                         profile.updated_at,
+                        profile.hf_revision,
+                        profile.catalog_source,
+                        profile.file_size_bytes,
                         profile.slug,
                     ),
                 )
@@ -441,6 +558,38 @@ class Repository:
             )
         return cfg
 
+    def get_managed_runtime(self, dry_run: bool) -> Optional[ManagedRuntime]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM managed_runtimes WHERE dry_run = ?", (int(dry_run),)
+            ).fetchone()
+            if row is None:
+                return None
+            return ManagedRuntime(
+                session_name=row["session_name"],
+                endpoint=row["endpoint"],
+                previous_endpoints=tuple(json.loads(row["previous_endpoints_json"])),
+                settle_until=row["settle_until"],
+            )
+
+    def save_managed_runtime(self, dry_run: bool, runtime: ManagedRuntime) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO managed_runtimes (dry_run, session_name, endpoint, previous_endpoints_json, settle_until)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(dry_run) DO UPDATE SET
+                    session_name=excluded.session_name, endpoint=excluded.endpoint,
+                    previous_endpoints_json=excluded.previous_endpoints_json, settle_until=excluded.settle_until
+                """,
+                (int(dry_run), runtime.session_name, runtime.endpoint,
+                 json.dumps(runtime.previous_endpoints), runtime.settle_until),
+            )
+
+    def clear_managed_runtime(self, dry_run: bool) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM managed_runtimes WHERE dry_run = ?", (int(dry_run),))
+
     def add_event(
         self,
         level: str,
@@ -488,3 +637,120 @@ class Repository:
                 }
                 for r in rows
             ]
+
+    def create_conversation(self, conversation_id: str, profile_slug: str, search: bool) -> dict:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            row = conn.execute(
+                """INSERT INTO panel_conversations
+                   (id, profile_slug, title, search_enabled, created_at, updated_at)
+                   VALUES (?, ?, 'Nova conversa', ?, ?, ?) RETURNING *""",
+                (conversation_id, profile_slug, int(search), now, now),
+            ).fetchone()
+        return dict(row)
+
+    def list_conversations(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM panel_conversations ORDER BY updated_at DESC, id LIMIT 100"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_conversation(self, conversation_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM panel_conversations WHERE id = ?", (conversation_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def set_conversation_search(self, conversation_id: str, enabled: bool) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE panel_conversations SET search_enabled = ?, updated_at = ? WHERE id = ?",
+                (int(enabled), utc_now_iso(), conversation_id),
+            )
+
+    def delete_conversation(self, conversation_id: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute(
+                """DELETE FROM panel_conversations WHERE id = ? AND NOT EXISTS (
+                    SELECT 1 FROM panel_turns WHERE conversation_id = ? AND status = 'pending'
+                    AND started_at > ?
+                )""",
+                (conversation_id, conversation_id, time.time() - 1800),
+            ).rowcount == 1
+
+    def list_turns(self, conversation_id: str) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT request_id, user_text, assistant_text, sources_json, status, started_at
+                   FROM panel_turns WHERE conversation_id = ? ORDER BY id""",
+                (conversation_id,),
+            ).fetchall()
+        return [
+            {
+                "request_id": row["request_id"],
+                "user_text": row["user_text"],
+                "assistant_text": row["assistant_text"],
+                "sources": json.loads(row["sources_json"]),
+                "status": (
+                    "failed" if row["status"] == "pending" and row["started_at"] <= time.time() - 1800
+                    else row["status"]
+                ),
+            }
+            for row in rows
+        ]
+
+    def begin_turn(self, conversation_id: str, request_id: str, text: str, attempt: str) -> str:
+        now = time.time()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT id FROM panel_conversations WHERE id = ?", (conversation_id,)).fetchone() is None:
+                return "missing"
+            conn.execute(
+                """UPDATE panel_turns SET status = 'failed'
+                   WHERE conversation_id = ? AND status = 'pending' AND started_at <= ?""",
+                (conversation_id, now - 1800),
+            )
+            row = conn.execute(
+                "SELECT * FROM panel_turns WHERE conversation_id = ? AND request_id = ?",
+                (conversation_id, request_id),
+            ).fetchone()
+            if row and row["user_text"] != text:
+                return "conflict"
+            if row and row["status"] == "complete":
+                return "complete"
+            if conn.execute(
+                "SELECT id FROM panel_turns WHERE conversation_id = ? AND status = 'pending'",
+                (conversation_id,),
+            ).fetchone():
+                return "busy"
+            if row:
+                # A retry is a new attempt at the original message, ordered after current history.
+                conn.execute("DELETE FROM panel_turns WHERE id = ?", (row["id"],))
+            conn.execute(
+                """INSERT INTO panel_turns
+                   (conversation_id, request_id, user_text, status, attempt_id, started_at)
+                   VALUES (?, ?, ?, 'pending', ?, ?)""",
+                (conversation_id, request_id, text, attempt, now),
+            )
+            title = " ".join(text[:160].split())[:70] or "Nova conversa"
+            conn.execute(
+                """UPDATE panel_conversations
+                   SET updated_at = ?, title = CASE WHEN title = 'Nova conversa' THEN ? ELSE title END
+                   WHERE id = ?""",
+                (utc_now_iso(), title, conversation_id),
+            )
+        return "started"
+
+    def finish_turn(
+        self, conversation_id: str, request_id: str, attempt: str,
+        answer: Optional[str] = None, sources: Optional[list[dict]] = None,
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE panel_turns SET status = ?, assistant_text = ?, sources_json = ?
+                   WHERE conversation_id = ? AND request_id = ? AND attempt_id = ? AND status = 'pending'""",
+                ("complete" if answer is not None else "failed", answer, json.dumps(sources or []),
+                 conversation_id, request_id, attempt),
+            )

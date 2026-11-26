@@ -37,6 +37,10 @@ class BudgetWatchdog:
             await self.orchestrator.refresh_usage()
             self._last_usage_poll = now
 
+        if state.status == RuntimeStatus.DRAINING:
+            await self.orchestrator.stop_runtime(reason="nova tentativa de liberação", retry_only=True)
+            return
+
         if state.status != RuntimeStatus.READY:
             return
 
@@ -46,17 +50,19 @@ class BudgetWatchdog:
             and state.usage_balance_cu < cfg.cu_hard_cap_min_balance
         ):
             await self.orchestrator.stop_runtime(
-                reason=f"hard_cap_reached ({state.usage_balance_cu:.1f} < {cfg.cu_hard_cap_min_balance:.1f} CU)"
+                reason=f"hard_cap_reached ({state.usage_balance_cu:.1f} < {cfg.cu_hard_cap_min_balance:.1f} CU)",
+                expected_start=state.started_at,
             )
             return
 
         # 2. Idle Scale-to-Zero per GPU type
-        if state.in_flight_requests == 0 and state.last_activity_ts > 0:
+        if state.in_flight_requests == 0 and state.last_activity_ts > 0 and state.locked_until_ts <= now:
             idle_seconds = now - state.last_activity_ts
             ttl_seconds = cfg.idle_ttl_seconds_for_gpu(state.active_gpu or "L4")
             if idle_seconds >= ttl_seconds:
                 await self.orchestrator.stop_runtime(
-                    reason=f"idle_ttl_exceeded ({int(idle_seconds)}s >= {ttl_seconds}s on {state.active_gpu})"
+                    reason=f"idle_ttl_exceeded ({int(idle_seconds)}s >= {ttl_seconds}s on {state.active_gpu})",
+                    expected_start=state.started_at,
                 )
 
     async def _loop(self) -> None:
